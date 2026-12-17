@@ -4,8 +4,11 @@
 Read-only. Python 3.10+ standard library only. It logs in once to the
 member's own customer space, reads the post-login interstitials and the
 synthèse, then (unless --no-dav) opens the current account's detail-dav
-journey and reads its account detail, pending and booked operations. It
-writes a report that holds key names, types, enum codes, timings and cookie
+journey and reads its account detail, pending and booked operations. With
+--securities it also opens the journeys of the first PEA-PME (00934) and the
+first securities account (00026) of the PLACEMENTS family, saves their public
+JavaScript and GETs, read-only, at most 8 holdings-like API paths found there.
+It writes a report that holds key names, types, enum codes, timings and cookie
 names, never values.
 
 Safety:
@@ -16,15 +19,20 @@ Safety:
   sent, as the bank's own page does.
 - A captcha request at the username step stops the run (fail closed).
 - Never posts kyc/done or first_visit/done: a pending interstitial is reported.
+- The securities step only POSTs context/sso/v1 (or v2) and the journey's own
+  standalone logout and login; it never calls a path naming an order, a sale,
+  a purchase, a subscription, a transfer, an update or a deletion.
 - Before writing, a leak guard looks for any value seen in a response, and the
   identifier, in the report; each hit is replaced by <redacted> and its path
   listed. If anything is still found after that, nothing is written.
 - Third-party URL paths (merchant logos) are dropped; a probe bug still
   writes the report, with the error type and code lines but no message.
+- ISINs are masked as str<isin> (also as keys); fund names keep their length only.
 - Reports (*.json) and saved JavaScript stay local: never commit or post them.
 
 Usage:
     python3 -I ca_probe.py --caisse ca-xxx [--no-dav] [--keepalive-minutes 75]
+    python3 -I ca_probe.py --caisse ca-xxx --no-dav --securities [--securities-js-dir securities-js]
     python3 -I ca_probe.py --list-caisses
 """
 from __future__ import annotations
@@ -34,6 +42,7 @@ import base64
 import getpass
 import http.cookiejar
 import json
+import os
 import re
 import sys
 import time
@@ -60,6 +69,15 @@ ENUM_KEYS = {
     "interstitials", "landingPage", "mpeSsoVersion",
 }
 ENUM_RE = re.compile(r"^[A-Z0-9_\-]{1,80}$|^[a-z_]{1,40}$|^\d{5,8}$")
+ISIN_RE = re.compile(r"[A-Z]{2}[A-Z0-9]{9}\d")
+# Holdings-like API words, and words of paths the probe must never call.
+SEC_WORDS = r"portefeuille|positions|valorisation|titres?|lignes|supports|instruments|encours|comptes-titres|(?<![a-z])pea(?![a-z])|assets|holdings"
+SEC_STRONG_RE = re.compile(r"positions|portefeuille|valorisation|lignes|holdings", re.I)
+# Journey ids are site structure (TITR, detail-epargne-pel-v2): kept, unless they
+# carry a long digit run or look like an ISIN.
+ID_PARCOURS_RE = re.compile(r"^(?!.*\d{5})[A-Za-z][A-Za-z0-9_\-]{0,79}$")
+FORBIDDEN_RE = re.compile(r"order|ordre|achat|vente|souscri|arbitrage|virement|transfer|subscribe|buy|sell|delete|update", re.I)
+SEC_GET_CAP = 8
 FR_MONTHS = ("janvier", "février", "fevrier", "mars", "avril", "mai", "juin", "juillet",
              "août", "aout", "septembre", "octobre", "novembre", "décembre", "decembre")
 
@@ -90,6 +108,8 @@ class Shaper:
             self.secrets.add(s)
 
     def mask(self, s: str) -> str:
+        if ISIN_RE.fullmatch(s):
+            return "str<isin>"
         low = s.lower()
         if any(re.search(rf"\b{m}\b", low) for m in FR_MONTHS):
             # Keep the format, drop the value: digits -> 9, month name -> <mois>,
@@ -135,7 +155,8 @@ class Shaper:
             self._remember(v)
             return "int" if isinstance(v, int) else "float"
         if isinstance(v, str):
-            if key in ENUM_KEYS and ENUM_RE.match(v):
+            keep = ID_PARCOURS_RE.match(v) if key == "id_parcours" else key in ENUM_KEYS and ENUM_RE.match(v)
+            if keep and not ISIN_RE.fullmatch(v):
                 self.enums_kept.add(v)
                 return f"enum:{v}"
             self._remember(v)
@@ -150,7 +171,14 @@ class Shaper:
                 self.shape(item, key, depth + 1)  # still feed the leak guard
             return {"__list__": len(v), "item": merged}
         if isinstance(v, dict):
-            return {k: self.shape(x, k, depth + 1) for k, x in v.items()}
+            out = {}
+            for k, x in v.items():
+                if isinstance(k, str) and ISIN_RE.fullmatch(k):  # holdings keyed by ISIN
+                    self._remember(k)
+                    out["<isin>"] = self.merge(out.get("<isin>"), self.shape(x, k, depth + 1))
+                else:
+                    out[k] = self.shape(x, k, depth + 1)
+            return out
         return type(v).__name__
 
     @staticmethod
@@ -239,7 +267,8 @@ class Client:
         return sorted(out, key=lambda d: (d["domain"], d["name"]))
 
     def request(self, label: str, method: str, url: str, *, body=None, headers=None,
-                accept: str = "application/json", record_body: bool = True, record: bool = True):
+                accept: str = "application/json", record_body: bool = True, record: bool = True,
+                report_path: str | None = None):
         h = {"User-Agent": UA, "Accept": accept, "Accept-Language": "fr-FR,fr;q=0.9"}
         if headers:
             h.update(headers)
@@ -264,7 +293,7 @@ class Client:
         ctype = (rh.get("Content-Type") or "").split(";")[0]
         entry = {
             "label": label, "t_s": round(time.monotonic() - self.t0, 1),
-            "method": method, "host": u.hostname, "path": re.sub(r"/\d{6,}", "/<id>", u.path),
+            "method": method, "host": u.hostname, "path": report_path or re.sub(r"/\d{6,}", "/<id>", u.path),
             "query_keys": sorted(urllib.parse.parse_qs(u.query, keep_blank_values=True)),
             "request_body_keys": sorted(body) if isinstance(body, dict) else None,
             "status": status, "ms": elapsed, "content_type": ctype,
@@ -294,11 +323,21 @@ class Client:
         else:
             entry["body"] = "<empty>"
         self.report["requests"].append(entry)
-        print(f"  {status} {method} {u.hostname}{u.path}  [{label}]", file=sys.stderr)
+        print(f"  {status} {method} {u.hostname}{report_path or u.path}  [{label}]", file=sys.stderr)
         return status, rh, parsed, (urllib.parse.urljoin(url, loc) if loc else None)
 
 
 # --------------------------------------------------------------------------- flow
+
+def code_location(e: BaseException) -> str:
+    """Where an exception was raised, as function:line hops (never its message,
+    which may quote bank data)."""
+    tb, where = e.__traceback__, []
+    while tb:
+        where.append(f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}")
+        tb = tb.tb_next
+    return " > ".join(where[-6:])
+
 
 def b64_nav_context(ctx: dict) -> str:
     # Same as the site: encodeURI(btoa(JSON.stringify(ctx)))
@@ -368,6 +407,13 @@ class Probe:
                     self.step_detail_dav()
                 except Stop as e:  # the detail hop is optional: keep the rest of the run
                     self.report.setdefault("detail_dav", {})["result"] = f"stopped: {e}"
+            if self.args.securities:
+                try:
+                    self.step_securities()
+                except Stop as e:
+                    self.report.setdefault("securities", {})["result"] = f"stopped: {e}"
+                except Exception as e:  # exploratory step: a probe bug must not cost the rest of the run
+                    self.report.setdefault("securities", {})["result"] = f"probe error {type(e).__name__} at {code_location(e)}"
             if self.on_partial:
                 self.on_partial(self)
             if self.args.keepalive_minutes:
@@ -379,13 +425,8 @@ class Probe:
         except KeyboardInterrupt:
             self.report["outcome"] = "interrupted"
         except Exception as e:  # a probe bug must not lose the run: keep the report, say where
-            tb = e.__traceback__
-            where = []
-            while tb:
-                where.append(f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}")
-                tb = tb.tb_next
             # Type and code locations only: an exception message may quote bank data.
-            self.report["outcome"] = f"probe error {type(e).__name__} at {' > '.join(where[-6:])}"
+            self.report["outcome"] = f"probe error {type(e).__name__} at {code_location(e)}"
             print(f"\nErreur du probe : {self.report['outcome']}", file=sys.stderr)
         finally:
             try:
@@ -666,14 +707,8 @@ class Probe:
         if not url:
             dav["result"] = f"journey {pid} not in the sitemap"
             return
-        # The site's iframe URL: url_parcours + context_id, sso=AzCode, nav_context_id.
-        params = {"context_id": v1["context_id"], "sso": "AzCode"}
-        if v1.get("nav_context_id"):
-            params["nav_context_id"] = v1["nav_context_id"]
-        u = urllib.parse.urlsplit(url)
-        q = urllib.parse.parse_qsl(u.query) + list(params.items())
-        page = urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, urllib.parse.urlencode(q), ""))
-        host = u.hostname
+        page = self.journey_page_url(url, v1)
+        host = urllib.parse.urlsplit(url).hostname
         kind, final, _ = self.follow("dav.page", page, target_host=host)
         html = (self.http.last_raw or b"").decode("utf-8", "replace")
         fu = urllib.parse.urlsplit(final)
@@ -685,7 +720,10 @@ class Probe:
         dav["base_path"] = re.sub(r"[0-9]+", "9", urllib.parse.urlsplit(base).path)
         cfg = self.fetch_public_config(base)
         dav["config_keys"] = sorted(cfg) if cfg else None
-        dav["js_bff_like_paths"] = self.save_and_scan_js(html, base)
+        if self.args.js_dir:
+            dav["js_bff_like_paths"], dav["js_files_saved"] = self.save_and_scan_js(html, base, self.args.js_dir)
+        else:
+            dav["js_bff_like_paths"] = []
         if not cfg or not cfg.get("bffRootUrl") or not cfg.get("clientId"):
             dav["result"] = "journey config without bffRootUrl/clientId"
             return
@@ -694,13 +732,26 @@ class Probe:
         seg = urllib.parse.urlsplit(final).path.split("/")[1]
         env = json.loads(json.dumps(cfg).replace("$1", seg))
         dav["bff_root_pattern"] = cfg["bffRootUrl"]
-        if not self.dav_login(dav, host, env):
+        if not self.journey_login(dav, host, env):
             return
         self.dav_context_and_operations(dav, host, env["bffRootUrl"].rstrip("/"), v1)
 
-    def fetch_public_config(self, base: str):
+    @staticmethod
+    def journey_page_url(url: str, v1: dict | None) -> str:
+        """The site's iframe URL: url_parcours + context_id, sso=AzCode, nav_context_id
+        (the bare url_parcours without an sso/v1 answer)."""
+        if not v1:
+            return url
+        params = {"context_id": v1["context_id"], "sso": "AzCode"}
+        if v1.get("nav_context_id"):
+            params["nav_context_id"] = v1["nav_context_id"]
+        u = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qsl(u.query) + list(params.items())
+        return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, urllib.parse.urlencode(q), ""))
+
+    def fetch_public_config(self, base: str, prefix: str = "dav"):
         for rel in ("assets/configuration/app-config.json", "assets/config/app-config.json"):
-            st, _, _, _ = self.http.request("dav.app-config", "GET", urllib.parse.urljoin(base, rel), record_body=False)
+            st, _, _, _ = self.http.request(f"{prefix}.app-config", "GET", urllib.parse.urljoin(base, rel), record_body=False)
             if st == 200:
                 try:
                     return json.loads(self.http.last_raw)
@@ -708,13 +759,20 @@ class Probe:
                     pass
         return None
 
-    def save_and_scan_js(self, html: str, base: str) -> list[str]:
+    DAV_WORDS = r"operations|context|security|compte|comptes|solde|ecritures|mouvements"
+
+    def save_and_scan_js(self, html: str, base: str, js_dir: str, words: str = DAV_WORDS,
+                         prefix: str = "dav", lead: bool = False) -> tuple[list[str], int]:
         """Save the journey's static JavaScript (public bundles, no account data) for
-        offline reading, and list the API-like paths it names."""
-        if not self.args.js_dir:
-            return []
-        import os
-        os.makedirs(self.args.js_dir, exist_ok=True)
+        offline reading ('' js_dir: read only), and list the API-like paths it names.
+        Returns (paths, files read)."""
+        if js_dir:
+            os.makedirs(js_dir, exist_ok=True)
+        # lead: also paths built on a base variable (`${this.bff}/x/positions`) or with
+        # up to two segments before the word (/clients/${id}/positions).
+        head = (r'(?:\$\{[^}`"\'\s]{1,40}\})?/?(?:bff/)?(?:api/)?(?:(?:[A-Za-z0-9_\-]+|\$\{[^}`"\'\s]{1,40}\})/){0,2}'
+                if lead else r'(?:/?bff)?/?(?:api/)?(?:v\d+/)?')
+        path_re = re.compile(r'[`"\'](' + head + r'(?:' + words + r')[A-Za-z0-9_\-/${}.]*)[`"\']')
         queue = re.findall(r'(?:src|href)="([^"]+\.js)"', html)
         seen, paths, saved = set(), set(), 0
         while queue and saved < 400:
@@ -722,29 +780,29 @@ class Probe:
             if name in seen or name.startswith(("http://", "https://")) and urllib.parse.urlsplit(name).hostname != urllib.parse.urlsplit(base).hostname:
                 continue
             seen.add(name)
-            st, _, _, _ = self.http.request("dav.js", "GET", urllib.parse.urljoin(base, name), accept="*/*", record=False)
+            st, _, _, _ = self.http.request(f"{prefix}.js", "GET", urllib.parse.urljoin(base, name), accept="*/*", record=False)
             if st != 200:
                 continue
             js = (self.http.last_raw or b"").decode("utf-8", "replace")
-            with open(os.path.join(self.args.js_dir, os.path.basename(name)), "w", encoding="utf-8") as f:
-                f.write(js)
+            if js_dir:
+                with open(os.path.join(js_dir, os.path.basename(name)), "w", encoding="utf-8") as f:
+                    f.write(js)
             saved += 1
             queue += [x for x in re.findall(r'["\'`]\.?/?([A-Za-z0-9_.-]*-[A-Za-z0-9_]{6,}\.js)["\'`]', js) if x not in seen]
-            for p_ in re.findall(r'[`"\']((?:/?bff)?/?(?:api/)?(?:operations|context|security|compte|comptes|solde|ecritures|mouvements)[A-Za-z0-9_\-/${}.]*)[`"\']', js):
+            for p_ in path_re.findall(js):
                 if len(p_) <= 80:
                     paths.add(p_)
-        self.report["detail_dav"]["js_files_saved"] = saved
-        return sorted(paths)
+        return sorted(paths), saved
 
-    def dav_headers(self, host: str) -> dict:
+    def journey_headers(self, host: str) -> dict:
         h = {"correlationId": str(uuid.uuid4()), "Origin": f"https://{host}", "Referer": f"https://{host}/"}
         x = self.http.cookie("XSRF-TOKEN", host)
         if x:
             h["X-XSRF-TOKEN"] = x
         return h
 
-    def dav_login(self, dav: dict, host: str, env: dict) -> bool:
-        """The journey's own login, as its JS does it (standalone auth library):
+    def journey_login(self, dav: dict, host: str, env: dict, prefix: str = "dav", name: str = "detail-dav") -> bool:
+        """A product journey's own login, as detail-dav's JS does it (standalone auth library):
         standalone logout, security/user -> state, CA-Connect authorize with the
         journey's client_id (silent: the CA-Connect session is alive), then
         POST security/login {code, state, redirectUrl}."""
@@ -752,13 +810,13 @@ class Probe:
         user_path = "/" + env.get("userPath", "/security/user").lstrip("/")
         login_path = "/" + env.get("loginPath", "/security/login").lstrip("/")
         logout_path = "/" + env.get("logoutPath", "/security/standalonelogout").lstrip("/")
-        self.http.request("dav.security.standalonelogout", "POST", f"{bff}{logout_path}", body={}, headers=self.dav_headers(host))
-        st, _, user, _ = self.http.request("dav.security.user", "GET", f"{bff}{user_path}", headers=self.dav_headers(host))
+        self.http.request(f"{prefix}.security.standalonelogout", "POST", f"{bff}{logout_path}", body={}, headers=self.journey_headers(host))
+        st, _, user, _ = self.http.request(f"{prefix}.security.user", "GET", f"{bff}{user_path}", headers=self.journey_headers(host))
         if isinstance(user, dict) and user.get("sid"):
             dav["login"] = "already authenticated"
             return True
         if not (isinstance(user, dict) and user.get("state")):
-            dav["result"] = f"detail-dav security/user answered {st} without state"
+            dav["result"] = f"{name} security/user answered {st} without state"
             return False
         self.shaper.secrets.add(env["clientId"])
         xu = urllib.parse.urlsplit(env.get("xConnectUrl") or f"{self.cac}/authorize")
@@ -766,15 +824,15 @@ class Probe:
         redirect = env.get("redirectUrl")
         q = {"client_id": env["clientId"], "redirect_uri": redirect, "response_type": "code", "scope": "openid",
              "marche_derive": env.get("marche", "particulier"), "state": user["state"]}
-        kind, _, cq = self.follow("dav.authorize", f"{xbase}/authorize?{urllib.parse.urlencode(q)}", target_host=host)
+        kind, _, cq = self.follow(f"{prefix}.authorize", f"{xbase}/authorize?{urllib.parse.urlencode(q)}", target_host=host)
         if kind != "callback":
-            dav["result"] = "CA-Connect did not return a code for detail-dav (silent SSO failed)"
+            dav["result"] = f"CA-Connect did not return a code for {name} (silent SSO failed)"
             return False
         body = {"code": cq["code"][0], "state": cq["state"][0], env.get("redirectUriParameterName", "redirectUrl"): redirect}
         if str(env.get("loginMethod", "POST")).upper() == "GET":
-            st, _, _, _ = self.http.request("dav.security.login", "GET", f"{bff}{login_path}?{urllib.parse.urlencode(body)}", headers=self.dav_headers(host))
+            st, _, _, _ = self.http.request(f"{prefix}.security.login", "GET", f"{bff}{login_path}?{urllib.parse.urlencode(body)}", headers=self.journey_headers(host))
         else:
-            st, _, _, _ = self.http.request("dav.security.login", "POST", f"{bff}{login_path}", body=body, headers=self.dav_headers(host))
+            st, _, _, _ = self.http.request(f"{prefix}.security.login", "POST", f"{bff}{login_path}", body=body, headers=self.journey_headers(host))
         dav["login"] = f"security/login {st}"
         return st == 200
 
@@ -783,17 +841,17 @@ class Probe:
         q = {"contextId": v1["context_id"]}
         if v1.get("nav_context_id"):
             q["navContextId"] = v1["nav_context_id"]
-        st, _, _, _ = self.http.request("dav.context", "GET", f"{bff}/context?{urllib.parse.urlencode(q)}", headers=self.dav_headers(host))
+        st, _, _, _ = self.http.request("dav.context", "GET", f"{bff}/context?{urllib.parse.urlencode(q)}", headers=self.journey_headers(host))
         dav["context_status"] = st
         status = {}
         for name in ("compte/detail", "operations/a-venir/information", "operations/a-venir/detail"):
-            st, _, _, _ = self.http.request(f"dav.{name}", "GET", f"{bff}/{name}", headers=self.dav_headers(host))
+            st, _, _, _ = self.http.request(f"dav.{name}", "GET", f"{bff}/{name}", headers=self.journey_headers(host))
             status[name] = st
         # operations/imputees: the site calls the same URL again for "more"; each answer
         # is cumulative (operationBlocs, nombreOperations, hasNext). Two calls at most.
         pages = []
         for i in range(2):
-            st, _, body, _ = self.http.request(f"dav.operations/imputees#{i}", "GET", f"{bff}/operations/imputees", headers=self.dav_headers(host))
+            st, _, body, _ = self.http.request(f"dav.operations/imputees#{i}", "GET", f"{bff}/operations/imputees", headers=self.journey_headers(host))
             status[f"operations/imputees#{i}"] = st
             if st != 200 or not isinstance(body, dict):
                 break
@@ -806,6 +864,222 @@ class Probe:
         dav["operations_status"] = status
         dav["imputees_pages"] = pages
         dav["result"] = "done"
+
+    # ------------------------------------------------------------------ securities
+
+    def journey_url(self, pid) -> str | None:
+        if not isinstance(pid, str):
+            return None
+        if pid in self.journey_urls:
+            return self.journey_urls[pid]
+        for k, v in self.journey_urls.items():
+            if k.lower() == pid.lower():
+                return v
+        return None
+
+    def placement_items(self) -> list[dict]:
+        found = []
+        def walk(o):
+            if isinstance(o, dict):
+                if "code_produit" in o:
+                    found.append(o)
+                for v in o.values():
+                    walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v)
+        walk(getattr(self, "synth_bodies", {}).get("PLACEMENTS"))
+        return found
+
+    @staticmethod
+    def enum_or_other(v) -> str | None:
+        if v is None:
+            return None
+        if isinstance(v, str) and ENUM_RE.match(v) and not ISIN_RE.fullmatch(v):
+            return v
+        return "<other>"
+
+    def step_securities(self) -> None:
+        print("7b. Titres : PEA-PME et compte-titres (lecture seule)", file=sys.stderr)
+        sec: dict = {"placements": [], "journeys": {}}
+        self.report["securities"] = sec
+        items = self.placement_items()
+        for it in items:
+            pid = it.get("id_parcours")
+            url = self.journey_url(pid)
+            sec["placements"].append({
+                "code_produit": self.enum_or_other(it.get("code_produit")),
+                # journey ids are site structure: kept by the Shaper or listed in the sitemap
+                "id_parcours": pid if pid in self.shaper.enums_kept or pid in self.journey_urls else self.enum_or_other(pid),
+                "journey_host": urllib.parse.urlsplit(url).hostname if url else None,
+                "item_has": sorted(k for k in ("id_parcours", "numero_compte", "id_element_contrat") if k in it)})
+        for code in ("00934", "00026"):
+            item = next((it for it in items if it.get("code_produit") == code), None)
+            if item is None:
+                continue
+            j: dict = {}
+            sec["journeys"][code] = j
+            try:
+                self.securities_journey(j, item, f"sec.{code}", os.path.join(self.args.securities_js_dir, code) if self.args.securities_js_dir else "")
+            except Stop as e:
+                j["result"] = f"stopped: {e}"
+            except Exception as e:  # the shapes are unknown: keep the other journey and the run
+                j["result"] = f"probe error {type(e).__name__} at {code_location(e)}"
+        sec["result"] = "done" if items else "no PLACEMENTS item with code_produit in the synthèse"
+
+    def securities_journey(self, j: dict, item: dict, prefix: str, js_dir: str) -> None:
+        pid = item.get("id_parcours")
+        if not pid:
+            j["result"] = "item without id_parcours"
+            return
+        spec = {k: item[k] for k in ("numero_compte", "id_element_contrat") if item.get(k) is not None}
+        body = {"id_parcours": pid, "nav_context": json.dumps({"contexte_specifique": spec}, separators=(",", ":"))}
+        st, _, v1, _ = self.http.request(f"{prefix}.sso.v1", "POST", f"{self.ec}/context/sso/v1", body=body, headers=self.ec_headers())
+        j["sso_v1_status"] = st
+        if st == 200 and isinstance(v1, dict) and v1.get("context_id"):
+            j["sso"] = "v1"
+        else:
+            v1 = None
+            st2, _, v2, _ = self.http.request(f"{prefix}.sso.v2", "POST", f"{self.ec}/context/sso/v2", body=body, headers=self.ec_headers())
+            j["sso_v2_status"] = st2
+            j["sso_v2_keys"] = sorted(v2) if isinstance(v2, dict) else (None if v2 is None else type(v2).__name__)
+            if st2 != 200 or not isinstance(v2, dict):
+                j["result"] = f"sso/v1 answered {st} without context_id, sso/v2 answered {st2}"
+                return
+            if v2.get("context_id"):
+                v1, j["sso"] = v2, "v2 with context_id"
+            else:
+                # How the customer space hands a v2 token to the frame is not known:
+                # load the bare page only, for its public config and JavaScript.
+                j["sso"] = "v2: token hand-off unknown, bare page loaded"
+        url = self.journey_url(pid)
+        if not url:
+            j["result"] = "journey not in the sitemap"
+            return
+        host = urllib.parse.urlsplit(url).hostname
+        _, final, _ = self.follow(f"{prefix}.page", self.journey_page_url(url, v1), target_host=host)
+        j["page_status"] = self.report["requests"][-1]["status"]
+        html = (self.http.last_raw or b"").decode("utf-8", "replace")
+        fu = urllib.parse.urlsplit(final)
+        if fu.hostname != host:
+            j["result"] = f"the journey page moved to another host ({fu.hostname})"
+            return
+        m = re.search(r'<base href="([^"]*)"', html)
+        j["base_href_found"] = bool(m)
+        base = urllib.parse.urljoin(final, m.group(1) if m else "./")
+        j["base_path"] = re.sub(r"[0-9]+", "9", urllib.parse.urlsplit(base).path)
+        cfg = self.fetch_public_config(base, prefix)
+        j["config_keys"] = sorted(cfg) if isinstance(cfg, dict) else None
+        paths, j["js_files_read"] = self.save_and_scan_js(html, base, js_dir, words=f"{self.DAV_WORDS}|{SEC_WORDS}", prefix=prefix, lead=True)
+        j["js_api_like_paths"] = paths
+        if not isinstance(cfg, dict) or not cfg.get("bffRootUrl") or not cfg.get("clientId"):
+            j["result"] = "journey config without bffRootUrl/clientId"
+            return
+        seg = fu.path.split("/")[1] if fu.path.count("/") >= 1 else ""
+        env = json.loads(json.dumps(cfg).replace("$1", seg))
+        j["bff_root_pattern"] = cfg["bffRootUrl"]
+        if not self.journey_login(j, host, env, prefix, name=prefix):
+            return
+        bff = env["bffRootUrl"].rstrip("/")
+        ctx = None
+        if v1:
+            q = {"contextId": v1["context_id"]}
+            if v1.get("nav_context_id"):
+                q["navContextId"] = v1["nav_context_id"]
+            st, _, ctx, _ = self.http.request(f"{prefix}.context", "GET", f"{bff}/context?{urllib.parse.urlencode(q)}",
+                                              headers=self.journey_headers(host))
+            j["context_status"] = st
+            j["context_shape"] = self.report["requests"][-1].get("body_shape")
+        else:
+            j["context_status"] = "skipped: no context_id"
+        self.securities_gets(j, host, bff, paths, item, v1, ctx, prefix)
+        j["result"] = "done"
+
+    @staticmethod
+    def bff_target(bff: str, path: str) -> str | None:
+        """Absolute URL of a JS path under the journey's BFF root, or None."""
+        root = urllib.parse.urlsplit(bff)
+        if path.startswith(("http://", "https://")):
+            u = urllib.parse.urlsplit(path)
+            ok = (u.scheme, u.hostname) == (root.scheme, root.hostname) and (u.path + "/").startswith(root.path.rstrip("/") + "/")
+            return path if ok else None
+        rel = path.lstrip("/")
+        segs = [x for x in root.path.split("/") if x]
+        for i in range(len(segs)):  # JS paths may repeat the root's tail ("bff/api/...")
+            tail = "/".join(segs[i:]) + "/"
+            if rel.startswith(tail):
+                rel = rel[len(tail):]
+                break
+        return f"{bff}/{rel}"
+
+    def securities_gets(self, j: dict, host: str, bff: str, paths: list[str], item: dict, v1, ctx, prefix: str) -> None:
+        """Read-only GETs of holdings-like paths named by the journey's JavaScript."""
+        values: dict[str, str] = {}
+        def add(k, v):
+            if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v):
+                values.setdefault(re.sub(r"[^a-z0-9]", "", str(k).lower()), str(v))
+        level = [ctx]  # breadth first: top-level names win over nested ones
+        for _ in range(4):
+            nxt = []
+            for o in level:
+                if isinstance(o, dict):
+                    for k, v in o.items():
+                        add(k, v)
+                        nxt.append(v)
+                elif isinstance(o, list):
+                    nxt += o[:20]
+            level = nxt
+        for k in ("numero_compte", "id_element_contrat"):
+            add(k, item.get(k))
+        if v1:
+            add("contextId", v1.get("context_id"))
+            add("navContextId", v1.get("nav_context_id"))
+        ph_re = re.compile(r"\$\{([^}]*)\}|\{([A-Za-z_][A-Za-z0-9_]*)\}")
+        gets, skipped, n = [], [], 0
+        sec_re = re.compile(SEC_WORDS, re.I)
+        def rank(t):  # the cap is small: strongest words first, then fewest placeholders
+            return (not SEC_STRONG_RE.search(t), len(ph_re.findall(t)), t)
+        for tpl in sorted(set(paths), key=rank):
+            if not sec_re.search(tpl):
+                continue
+            if FORBIDDEN_RE.search(tpl):
+                skipped.append({"path": tpl, "why": "forbidden word"})
+                continue
+            if re.search(r"\.[A-Za-z0-9]{2,5}$", tpl) or re.match(r"(?:\$\{[^}]*\})?/?assets/", tpl):
+                skipped.append({"path": tpl, "why": "static file"})
+                continue
+            missing = []
+            def fill(m):
+                name = (m.group(1) or m.group(2) or "").split(".")[-1].strip()
+                v = values.get(re.sub(r"[^a-z0-9]", "", name.lower()))
+                if v is None:
+                    missing.append(name)
+                    return m.group(0)
+                return urllib.parse.quote(v, safe="")
+            # A leading ${...} named like a base URL is the journey's BFF root.
+            lead = re.match(r"\$\{([^}]*)\}", tpl)
+            body_tpl = tpl[lead.end():] if lead and re.search(r"bff|root|base|url|api|host", lead.group(1), re.I) else tpl
+            filled = ph_re.sub(fill, body_tpl)
+            if missing or "$" in filled:
+                skipped.append({"path": tpl, "why": "placeholder not known"})
+                continue
+            url = self.bff_target(bff, filled)
+            if not url:
+                skipped.append({"path": tpl, "why": "not under the BFF root"})
+                continue
+            if FORBIDDEN_RE.search(url):
+                skipped.append({"path": tpl, "why": "forbidden word"})
+                continue
+            if n >= SEC_GET_CAP:
+                skipped.append({"path": tpl, "why": f"cap of {SEC_GET_CAP} GETs reached"})
+                continue
+            n += 1
+            st, _, _, _ = self.http.request(f"{prefix}.get#{n}", "GET", url, headers=self.journey_headers(host),
+                                            report_path=f"<bff>/{tpl.lstrip('/')}")
+            e = self.report["requests"][-1]
+            gets.append({"path": tpl, "status": st, "body_shape": e.get("body_shape", e.get("body"))})
+        j["gets"] = gets
+        j["skipped"] = skipped
 
     def step_keepalive_and_renewal(self) -> None:
         minutes = self.args.keepalive_minutes
@@ -851,16 +1125,34 @@ class Probe:
 
 # Report fields built only from the bank's public JavaScript, public config or site
 # map: they are not account data, and common words there must not block the report.
+# "*" is any key of an object or any item of a list. Filled URLs and response
+# shapes are never listed here.
+_SEC_J = ("securities", "journeys", "*")
 PUBLIC_FIELDS = {("detail_dav", "js_bff_like_paths"), ("detail_dav", "bff_root_pattern"),
-                 ("detail_dav", "base_path"), ("detail_dav", "config_keys"), (None, "sitemap_journeys")}
+                 ("detail_dav", "base_path"), ("detail_dav", "config_keys"), ("sitemap_journeys",),
+                 _SEC_J + ("js_api_like_paths",), _SEC_J + ("bff_root_pattern",), _SEC_J + ("base_path",),
+                 _SEC_J + ("config_keys",), _SEC_J + ("gets", "*", "path"), _SEC_J + ("skipped", "*", "path")}
+
+
+def _drop(o, path: tuple) -> None:
+    if not path:
+        return
+    head, rest = path[0], path[1:]
+    if head == "*":
+        kids = list(o.values()) if isinstance(o, dict) else (o if isinstance(o, list) else [])
+        for k in kids:
+            _drop(k, rest)
+    elif isinstance(o, dict):
+        if rest:
+            _drop(o.get(head), rest)
+        else:
+            o.pop(head, None)
 
 
 def leak_check(report: dict, shaper: Shaper) -> list[str]:
     checked = json.loads(json.dumps(report, ensure_ascii=False))
-    for parent, key in PUBLIC_FIELDS:
-        target = checked if parent is None else checked.get(parent)
-        if isinstance(target, dict):
-            target.pop(key, None)
+    for path in PUBLIC_FIELDS:
+        _drop(checked, path)
     text = json.dumps(checked, ensure_ascii=False)
     hits = []
     for s in shaper.secrets:
@@ -878,20 +1170,24 @@ def leak_check(report: dict, shaper: Shaper) -> list[str]:
             hits.append(s)
     if re.search(IBAN_RE, text):
         hits.append("<IBAN-like>")
+    if re.search(ISIN_SCAN, text):
+        hits.append("<ISIN-like>")
     return hits
 
 
 IBAN_RE = r"FR\d{2}[ ]?\d{4}[0-9A-Z ]*"
+ISIN_SCAN = r"(?<![A-Za-z0-9])[A-Z]{2}[A-Z0-9]{9}\d(?![A-Za-z0-9])"
 
 
 def redact(report, values: list[str]) -> list[str]:
     """Replace every listed value in strings and keys by <redacted>, in place.
     Returns the JSON paths that were changed (paths only, never the values)."""
-    plain = sorted((v for v in values if v != "<IBAN-like>"), key=len, reverse=True)
+    plain = sorted((v for v in values if v not in ("<IBAN-like>", "<ISIN-like>")), key=len, reverse=True)
     where: list[str] = []
 
     def clean(x: str, path: str) -> str:
         y = re.sub(IBAN_RE, "<redacted>", x)  # first: an IBAN contains the account number
+        y = re.sub(ISIN_SCAN, "<redacted>", y)
         for v in plain:
             y = y.replace(v, "<redacted>")
         if y != x:
@@ -928,6 +1224,10 @@ def main(argv=None, host_map=None, inputs=None) -> int:
     ap.add_argument("--out", default="ca_probe_report.json")
     ap.add_argument("--no-dav", action="store_true", help="skip the detail-dav hop (current-account operations)")
     ap.add_argument("--js-dir", default="detail-dav-js", help="where to save the detail-dav public JavaScript ('' to skip)")
+    ap.add_argument("--securities", action="store_true",
+                    help="also open the PEA-PME (00934) and securities-account (00026) journeys, read-only")
+    ap.add_argument("--securities-js-dir", default="securities-js",
+                    help="where to save the securities journeys' public JavaScript ('' to read without saving)")
     args = ap.parse_args(argv)
 
     cfg_url = f"https://{HOST_CAC}/fe/assets/configuration/app-config.json"

@@ -1,4 +1,5 @@
 # Reports and saved bank JavaScript never leave the machine.
 *.json
 detail-dav-js/
+securities-js/
 __pycache__/

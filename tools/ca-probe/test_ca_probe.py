@@ -21,6 +21,19 @@ IDENT = "98765432101"
 ACCOUNT_NUMBER = "40012345678"
 DAV = "detail-dav.credit-agricole.fr"
 DAV_PAGE = f"https://{DAV}/ca-test/fe/"
+SEC = "titr.credit-agricole.fr"
+SEC_PAGE = f"https://{SEC}/ca-test/fe/"
+PT = "producteur-titres.credit-agricole.fr"
+PT_PAGE = f"https://{PT}/ca-test/fe/"
+PEA_NUMBER = "50012345678"
+CTO_NUMBER = "50012345699"
+FUND = "FONDS EXEMPLE ACTIONS PME"
+SEC_JS = (b'const a="/portefeuille/positions";const b=`/comptes-titres/${t.numeroCompte}/lignes`;'
+          b'const c=`/portefeuille/${p.idPortefeuille}/valorisation`;const d="/ordres/achat";'
+          b'const e=`/titres/${t.numeroCompte}/vente`;const f="/context";const g="assets/i18n/fr.json";'
+          b'const h="/positions/update";const i=`${this.bffUrl}/clients/${t.numeroCompte}/positions`;'
+          b'const j=`${e}/encours`;const k="assets/fonts/x.woff2";')
+FORBIDDEN = ("ordre", "achat", "vente", "update", "souscri", "virement")
 
 
 class Bank:
@@ -31,6 +44,7 @@ class Bank:
         self.calls = []
         self.securipass_polls = 0
         self.sequence_read = False
+        self.placements = False
 
 
 def make_handler(bank: Bank):
@@ -77,11 +91,11 @@ def make_handler(bank: Bank):
                     return self._send(body={"sid": "secret-sid-1", "cael": "CAEL-SECRET-77", "partnerId": "partner-secret"})
                 return self._send(body={"state": "STATE-abc-123", "csid": "CSID-xyz-789"}, cookies=["XSRF-TOKEN=ecxsrf"])
             if host == CAC and path == "/authorize":
-                assert q["client_id"][0] in (ca_probe.CLIENT_ID, "dav-client")
+                assert q["client_id"][0] in (ca_probe.CLIENT_ID, "dav-client", "sec-client")
                 if q["client_id"][0] == ca_probe.CLIENT_ID:
                     assert q["structure_id"] == ["99900"]
                 if ck.get("CACSESS") == "1":
-                    code = "CODE-silent" if q["client_id"][0] == ca_probe.CLIENT_ID else "DAVCODE-secret"
+                    code = {ca_probe.CLIENT_ID: "CODE-silent", "dav-client": "DAVCODE-secret"}.get(q["client_id"][0], "SECCODE-secret")
                     return self._send(302, location=f"{q['redirect_uri'][0]}?code={code}&state={q['state'][0]}")
                 return self._send(302, location=f"https://{CAC}/fe/?ctx_token=CTX-secret-1",
                                   cookies=["XSRF-TOKEN=cacxsrf", "browserId=b1"])
@@ -132,12 +146,22 @@ def make_handler(bank: Bank):
                     if sc == "leak_key":
                         return self._send(body={ACCOUNT_NUMBER: item})
                     return self._send(body=[{"code_grande_famille": "COMPTES", "elements": [item, dict(item, numero_compte="40012345679", numero_contrat="40012345679", solde=-12.5)]}])
+                if fams == ["PLACEMENTS"] and bank.placements:
+                    def pl(code, pid, num, ec, label):
+                        return {"code_produit": code, "id_parcours": pid, "numero_compte": num, "id_element_contrat": ec,
+                                "libelle_produit": label, "solde": 9876.54, "devise": "EUR"}
+                    return self._send(body=[{"code_grande_famille": "PLACEMENTS", "elements": [
+                        pl("00934", "TITR", PEA_NUMBER, "EC-sec-31", "PEA PME JEAN EXEMPLE"),
+                        pl("00052", "DETAIL-ESPECES-PEA", "50012345680", "EC-sec-33", "COMPTE ESPECE PEA"),
+                        pl("00026", "PRODUCTEUR-TITRES", CTO_NUMBER, "EC-sec-32", "COMPTE TITRES JEAN"),
+                        pl("00011", "detail-epargne-pel-v2", "50012345611", "EC-sec-34", "PEL JEAN")]}])
                 return self._send(200)
             if host == EC and path in ("/bff/api/synthesis/contract", "/bff/api/synthesis/cartes/differes"):
                 return self._send(200)
             if host == EC and path == "/bff/api/navigation/sitemap":
                 return self._send(body=[{"id_parcours": "DETAIL-COMPTE-DAV", "remote": {"url_parcours": DAV_PAGE}},
-                                        {"id_parcours": "TITR", "remote": {"url_parcours": "https://titr.credit-agricole.fr/"}}])
+                                        {"id_parcours": "TITR", "remote": {"url_parcours": SEC_PAGE}},
+                                        {"id_parcours": "PRODUCTEUR-TITRES", "remote": {"url_parcours": PT_PAGE}}])
             if host == EC and path == "/bff/api/interstitials/post_authentication_journey_sequence":
                 bank.sequence_read = True
                 pending = ["NOTIFICATION-KYC"] if sc == "kyc_pending" else []
@@ -149,9 +173,66 @@ def make_handler(bank: Bank):
                 if not bank.sequence_read or sc == "kyc_pending":
                     return self._send(403, body=b"Interstitial block: you must complete required interstitial.", ctype="")
                 nav = json.loads(body["nav_context"])
+                if sc == "sec_all_fail" and body["id_parcours"] != "DETAIL-COMPTE-DAV":
+                    return self._send(500, body={"errors": [{"key": "technical_error"}]})
+                if body["id_parcours"] == "TITR":
+                    assert nav == {"contexte_specifique": {"numero_compte": PEA_NUMBER, "id_element_contrat": "EC-sec-31"}}, nav
+                    return self._send(body={"context_id": "ctx-sec-secret", "nav_context_id": "nav-sec-secret"})
+                if body["id_parcours"] == "PRODUCTEUR-TITRES":
+                    return self._send(404, body={"errors": [{"key": "unknown_parcours"}]})
                 assert body["id_parcours"] == "DETAIL-COMPTE-DAV"
                 assert nav == {"contexte_specifique": {"numero_compte": ACCOUNT_NUMBER, "id_element_contrat": "EC-secret-55"}}, nav
                 return self._send(body={"context_id": "ctxid-secret-1", "nav_context_id": "nav-secret-2", "iidc": "iidc-secret-3"})
+            if host == EC and path == "/bff/api/context/sso/v2":
+                if sc == "sec_all_fail":
+                    return self._send(500, body={"errors": [{"key": "technical_error"}]})
+                assert body["id_parcours"] == "PRODUCTEUR-TITRES", body
+                assert json.loads(body["nav_context"]) == {"contexte_specifique": {"numero_compte": CTO_NUMBER, "id_element_contrat": "EC-sec-32"}}
+                return self._send(body={"token": "TOK-secret-9", "expires_in": 60})
+            if host == PT:
+                if path == "/ca-test/fe/":
+                    bank.pt_page_query = q
+                    return self._send(body=b'<html><head><base href="/ca-test/fe/"></head></html>', ctype="text/html")
+                return self._send(404)
+            if host == SEC:
+                bff = "/ca-test/bff"
+                if path == "/ca-test/fe/":
+                    assert q["context_id"] == ["ctx-sec-secret"] and q["sso"] == ["AzCode"] and q["nav_context_id"] == ["nav-sec-secret"], q
+                    return self._send(body=b'<html><head><base href="/ca-test/fe/"></head><script src="main-SEC12345.js"></script></html>', ctype="text/html")
+                if path == "/ca-test/fe/assets/configuration/app-config.json":
+                    return self._send(body={"bffRootUrl": f"https://{SEC}/$1/bff", "userType": "customer",
+                                            "xConnectUrl": f"https://{CAC}/authorize",
+                                            "clientId": "sec-client", "redirectUrl": f"https://{SEC}/$1/fe/"})
+                if path == "/ca-test/fe/main-SEC12345.js":
+                    js = SEC_JS
+                    if sc == "many_paths":
+                        js += b"".join(b'const x%d="/encours/n%02d";' % (i, i) for i in range(12))
+                    return self._send(body=js, ctype="text/javascript")
+                if path == bff + "/security/standalonelogout":
+                    return self._send(200)
+                if path == bff + "/security/user":
+                    if ck.get("SECSID") == "1":
+                        return self._send(body={"sid": "sec-sid-secret"})
+                    return self._send(body={"state": "SECSTATE-secret"}, cookies=["XSRF-TOKEN=secxsrf"])
+                if path == bff + "/security/login":
+                    assert method == "POST" and body == {"code": "SECCODE-secret", "state": "SECSTATE-secret", "redirectUrl": SEC_PAGE}, body
+                    return self._send(body={}, cookies=["SECSID=1"])
+                if ck.get("SECSID") != "1":
+                    return self._send(401)
+                if path == bff + "/context":
+                    assert q == {"contextId": ["ctx-sec-secret"], "navContextId": ["nav-sec-secret"]}, q
+                    return self._send(body={"contextId": "ctx-sec-new", "navigation": {"source": "SYNTHESE"}})
+                if path == bff + "/portefeuille/positions":
+                    return self._send(body={"positions": [{"isin": "FR0000000000", "libelle": FUND, "quantite": 12.5,
+                                                           "cours": 101.23, "valorisation": 1265.38, "devise": "EUR",
+                                                           "nature": "LU0000000000"}],
+                                            "total": 1265.38})
+                if path == bff + f"/comptes-titres/{PEA_NUMBER}/lignes":
+                    return self._send(body={"parIsin": {"LU0000000000": {"quantite": 3.0, "libelle": FUND}}})
+                if path == bff + f"/clients/{PEA_NUMBER}/positions":
+                    return self._send(body={"positions": []})
+                if path.startswith(bff + "/encours/"):
+                    return self._send(body={})
             if host == DAV:
                 bff = "/ca-test/bff"
                 if path == "/ca-test/fe/":
@@ -219,7 +300,18 @@ class ProbeTest(unittest.TestCase):
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.bank))
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        self.hosts = {EC: base, CAC: base, DAV: base}
+        self.hosts = {EC: base, CAC: base, DAV: base, SEC: base, PT: base}
+        # No test may reach a real host: an unmapped host is recorded and refused locally.
+        self.unmapped = []
+        self._real = ca_probe.Client._real
+        unmapped = self.unmapped
+        def guarded(client, url):
+            host = urllib.parse.urlsplit(url).hostname
+            if host not in client.host_map:
+                unmapped.append(host)
+                return "http://127.0.0.1:1/blocked"
+            return self._real(client, url)
+        ca_probe.Client._real = guarded
         self.tmp = tempfile.mkdtemp()
         self.out = os.path.join(self.tmp, "r.json")
         self._sleep = ca_probe.time.sleep
@@ -227,7 +319,9 @@ class ProbeTest(unittest.TestCase):
 
     def tearDown(self):
         ca_probe.time.sleep = self._sleep
+        ca_probe.Client._real = self._real
         self.srv.shutdown()
+        self.assertEqual(self.unmapped, [], "a test tried to reach an unmapped host")
 
     def run_probe(self, scenario="happy", code=CODE, code2=None, extra=()):
         self.bank.scenario = scenario
@@ -363,6 +457,146 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(self.run_probe(extra=["--browser-metadata"]), 0)
         self.assertIn("browserMetaData", self.calls("/bff/api/authentication/login")[0][4])
 
+    # ----- securities journeys (--securities)
+
+    def run_securities(self, scenario="happy", extra=("--no-dav",)):
+        self.bank.placements = True
+        self.sec_js = os.path.join(self.tmp, "sec-js")
+        return self.run_probe(scenario, extra=[*extra, "--securities", "--securities-js-dir", self.sec_js])
+
+    def sec_calls(self):
+        return [c for c in self.bank.calls if c[1] in (SEC, PT)]
+
+    def test_securities_is_off_by_default(self):
+        self.bank.placements = True
+        self.assertEqual(self.run_probe(), 0)
+        r = self.report()
+        self.assertNotIn("securities", r)
+        self.assertEqual(self.sec_calls(), [])
+        self.assertEqual(self.calls("/bff/api/context/sso/v2"), [])
+        self.assertEqual([c[4]["id_parcours"] for c in self.calls("/bff/api/context/sso/v1")], ["DETAIL-COMPTE-DAV"])
+
+    def test_securities_happy_path_shapes(self):
+        self.assertEqual(self.run_securities(), 0)
+        r = self.report()
+        self.assertEqual(r["outcome"], "ok")
+        self.assertNotIn("detail_dav", r)  # --no-dav still skips the current account
+        sec = r["securities"]
+        self.assertEqual(sec["result"], "done")
+        self.assertEqual(sec["placements"], [
+            {"code_produit": "00934", "id_parcours": "TITR", "journey_host": SEC,
+             "item_has": ["id_element_contrat", "id_parcours", "numero_compte"]},
+            {"code_produit": "00052", "id_parcours": "DETAIL-ESPECES-PEA", "journey_host": None,
+             "item_has": ["id_element_contrat", "id_parcours", "numero_compte"]},
+            {"code_produit": "00026", "id_parcours": "PRODUCTEUR-TITRES", "journey_host": PT,
+             "item_has": ["id_element_contrat", "id_parcours", "numero_compte"]},
+            {"code_produit": "00011", "id_parcours": "detail-epargne-pel-v2", "journey_host": None,
+             "item_has": ["id_element_contrat", "id_parcours", "numero_compte"]}])
+        pea = sec["journeys"]["00934"]
+        self.assertEqual(pea["result"], "done", pea)
+        self.assertEqual((pea["sso_v1_status"], pea["sso"]), (200, "v1"))
+        self.assertNotIn("sso_v2_status", pea)
+        self.assertEqual(pea["login"], "security/login 200")
+        self.assertEqual(pea["context_status"], 200)
+        self.assertIn("navigation", pea["context_shape"])
+        self.assertIn("bffRootUrl", pea["config_keys"])
+        self.assertEqual(pea["js_files_read"], 1)
+        self.assertEqual(os.listdir(os.path.join(self.sec_js, "00934")), ["main-SEC12345.js"])
+        self.assertIn("/portefeuille/positions", pea["js_api_like_paths"])
+        gets = {g["path"]: g for g in pea["gets"]}
+        self.assertEqual(sorted(gets), ["${this.bffUrl}/clients/${t.numeroCompte}/positions",
+                                        "/comptes-titres/${t.numeroCompte}/lignes", "/portefeuille/positions"])
+        self.assertEqual({g["status"] for g in gets.values()}, {200})
+        pos = gets["/portefeuille/positions"]["body_shape"]["positions"]["item"]
+        self.assertEqual(pos["isin"], "str<isin>")
+        self.assertEqual(pos["nature"], "str<isin>")  # an ISIN is never kept as an enum
+        self.assertEqual(pos["libelle"], f"str<len:{len(FUND)}>")
+        self.assertEqual(pos["quantite"], "float")
+        self.assertIn("<isin>", gets["/comptes-titres/${t.numeroCompte}/lignes"]["body_shape"]["parIsin"])
+        why = {x["path"]: x["why"] for x in pea["skipped"]}
+        self.assertEqual(why["/portefeuille/${p.idPortefeuille}/valorisation"], "placeholder not known")
+        self.assertEqual(why["/positions/update"], "forbidden word")
+        self.assertNotIn("/ordres/achat", gets)  # no holdings word: not even a candidate
+        self.assertEqual(why["/titres/${t.numeroCompte}/vente"], "forbidden word")
+        self.assertEqual(why["assets/i18n/fr.json"], "static file")
+        self.assertEqual(why["assets/fonts/x.woff2"], "static file")
+        self.assertEqual(why["${e}/encours"], "placeholder not known")
+        # The report keeps the template, never the filled account number.
+        self.assertIn("<bff>/comptes-titres/${t.numeroCompte}/lignes", [e["path"] for e in r["requests"]])
+        cto = sec["journeys"]["00026"]
+        self.assertEqual((cto["sso_v1_status"], cto["sso_v2_status"]), (404, 200))
+        self.assertEqual(cto["sso_v2_keys"], ["expires_in", "token"])
+        self.assertTrue(cto["sso"].startswith("v2: token hand-off unknown"))
+        self.assertEqual(self.bank.pt_page_query, {})  # no invented token parameter
+        self.assertEqual(cto["result"], "journey config without bffRootUrl/clientId")
+        self.assertEqual([c[4]["id_parcours"] for c in self.calls("/bff/api/context/sso/v2")], ["PRODUCTEUR-TITRES"])
+        self.assertNotIn("00052", sec["journeys"])
+        self.assertNotIn("00011", sec["journeys"])
+
+    def test_securities_leak_guard_on_isin_and_fund_names(self):
+        self.assertEqual(self.run_securities(), 0)
+        r = self.report()
+        text = json.dumps(r, ensure_ascii=False)
+        for secret in ("FR0000000000", "LU0000000000", FUND, "FONDS", "1265.38", "101.23", "9876.54", PEA_NUMBER,
+                       CTO_NUMBER, "EC-sec", "ctx-sec", "nav-sec", "SECCODE", "SECSTATE", "sec-sid", "TOK-secret",
+                       "secxsrf", "sec-client", "JEAN"):
+            self.assertNotIn(secret, text, secret)
+        self.assertIn("str<isin>", text)
+        self.assertNotIn("redacted", r)  # shape-only by construction, not by the guard
+
+    def test_securities_never_calls_forbidden_paths(self):
+        self.assertEqual(self.run_securities(), 0)
+        posts = [(c[1], c[2]) for c in self.bank.calls if c[0] == "POST"]
+        for host, path in posts:
+            self.assertTrue(path.endswith(("/context/sso/v1", "/context/sso/v2", "/security/standalonelogout",
+                                           "/security/login", "/authentication/username", "/authentication/login")), path)
+        for c in self.sec_calls():
+            self.assertFalse(any(w in c[2].lower() for w in FORBIDDEN), c[2])
+        self.assertTrue(any(c[2] == "/ca-test/bff/portefeuille/positions" for c in self.sec_calls()))
+
+    def test_securities_get_cap(self):
+        self.assertEqual(self.run_securities("many_paths"), 0)
+        pea = self.report()["securities"]["journeys"]["00934"]
+        self.assertEqual(pea["result"], "done", pea)
+        self.assertEqual(len(pea["gets"]), ca_probe.SEC_GET_CAP)
+        capped = [x for x in pea["skipped"] if x["why"].startswith("cap of")]
+        self.assertEqual(len(capped), 15 - ca_probe.SEC_GET_CAP)
+        # the strongest words go first, literal paths before templated ones
+        self.assertEqual(pea["gets"][0]["path"], "/portefeuille/positions")
+        self.assertTrue(all(x["path"].startswith("/encours/n") for x in capped), capped)
+        data_gets = [c for c in self.bank.calls if c[1] == SEC and c[0] == "GET" and "/bff/" in c[2]
+                     and not c[2].endswith(("/security/user", "/context"))]
+        self.assertEqual(len(data_gets), ca_probe.SEC_GET_CAP)
+        self.assertIn("/ca-test/bff/portefeuille/positions", [c[2] for c in data_gets])
+
+    def test_securities_failure_keeps_the_run(self):
+        self.assertEqual(self.run_securities("sec_all_fail", extra=()), 0)
+        r = self.report()
+        self.assertEqual(r["outcome"], "ok")
+        self.assertEqual(r["detail_dav"]["result"], "done")
+        for code in ("00934", "00026"):
+            j = r["securities"]["journeys"][code]
+            self.assertEqual((j["sso_v1_status"], j["sso_v2_status"]), (500, 500))
+            self.assertIn("sso/v2 answered 500", j["result"])
+        self.assertEqual(self.sec_calls(), [])
+        self.assertTrue(any(e["label"] == "logout" for e in r["requests"]))
+
+    def test_securities_probe_bug_stops_only_that_journey(self):
+        orig = ca_probe.Probe.securities_gets
+        def boom(self, *a):
+            raise KeyError("FR0000000000 FONDS EXEMPLE")
+        ca_probe.Probe.securities_gets = boom
+        try:
+            self.assertEqual(self.run_securities(), 0)
+        finally:
+            ca_probe.Probe.securities_gets = orig
+        r = self.report()
+        self.assertEqual(r["outcome"], "ok")
+        pea = r["securities"]["journeys"]["00934"]
+        self.assertTrue(pea["result"].startswith("probe error KeyError at "), pea["result"])
+        self.assertEqual(r["securities"]["journeys"]["00026"]["result"], "journey config without bffRootUrl/clientId")
+        self.assertNotIn("FONDS", json.dumps(r))
+
     def test_keepalive_then_silent_renewal(self):
         self.assertEqual(self.run_probe("expired_after_keepalive", extra=["--keepalive-minutes", "0.02"]), 0)
         r = self.report()
@@ -387,6 +621,31 @@ class ShaperMergeTest(unittest.TestCase):
         json.dumps(shape)  # serialisable, no exception
         self.assertIn("__optional__", shape["item"]["a"])
         self.assertIn("__oneof__", shape["item"]["a"]["__optional__"])
+
+
+class IsinTest(unittest.TestCase):
+    def test_isin_is_masked_never_kept(self):
+        sh = ca_probe.Shaper()
+        shape = sh.shape({"code_produit": "FR0000000000", "isin": "LU0000000000", "LU1234567890": {"q": 1.5},
+                          "libelle": "FONDS EXEMPLE"})
+        self.assertEqual(shape, {"code_produit": "str<isin>", "isin": "str<isin>", "<isin>": {"q": "float"},
+                                 "libelle": "str<len:13>"})
+        self.assertEqual(sh.enums_kept, set())
+        self.assertIn("LU1234567890", sh.secrets)
+
+    def test_journey_ids_are_kept_unless_they_look_like_data(self):
+        sh = ca_probe.Shaper()
+        self.assertEqual(sh.shape("detail-epargne-pel-v2", "id_parcours"), "enum:detail-epargne-pel-v2")
+        self.assertEqual(sh.shape("PEA-40012345678", "id_parcours"), "str<len:15>")
+        self.assertEqual(sh.shape("FR0000000000", "id_parcours"), "str<isin>")
+
+    def test_leak_check_and_redact_catch_isins(self):
+        sh = ca_probe.Shaper()
+        rep = {"a": "LU0000000000", "b": {"DE000A0D6554": 1}, "ok": "AUTHENTICATED"}
+        self.assertIn("<ISIN-like>", ca_probe.leak_check(rep, sh))
+        ca_probe.redact(rep, ["<ISIN-like>"])
+        self.assertEqual(rep, {"a": "<redacted>", "b": {"<redacted>": 1}, "ok": "AUTHENTICATED"})
+        self.assertEqual(ca_probe.leak_check(rep, sh), [])
 
 
 class UrlMaskTest(unittest.TestCase):
